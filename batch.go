@@ -570,6 +570,15 @@ func (b *Batch) release() {
 
 func (b *Batch) refreshMemTableSize() error {
 	b.memTableSize = 0
+	if b.index != nil {
+		b.index.Init(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+		b.rangeDelIndex = nil
+		b.rangeKeyIndex = nil
+		b.tombstones = nil
+		b.tombstonesSeqNum = 0
+		b.rangeKeys = nil
+		b.rangeKeysSeqNum = 0
+	}
 	if len(b.data) < batchrepr.HeaderLen {
 		return nil
 	}
@@ -577,7 +586,8 @@ func (b *Batch) refreshMemTableSize() error {
 	b.countRangeDels = 0
 	b.countRangeKeys = 0
 	b.minimumFormatMajorVersion = 0
-	for r := b.Reader(); ; {
+	for r := b.Reader(); len(r) > 0; {
+		offset := uintptr(unsafe.Pointer(&r[0])) - uintptr(unsafe.Pointer(&b.data[0]))
 		kind, key, value, ok, err := r.Next()
 		if !ok {
 			if err != nil {
@@ -608,6 +618,26 @@ func (b *Batch) refreshMemTableSize() error {
 			continue
 		default: // batchKindInvalid
 			return errors.Wrapf(ErrInvalidBatch, "unrecognized kind %v", kind)
+		}
+		if b.index != nil {
+			var err error
+			switch info.category {
+			case batchKindRangeDel:
+				if b.rangeDelIndex == nil {
+					b.rangeDelIndex = batchskl.NewSkiplist(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+				}
+				err = b.rangeDelIndex.Add(uint32(offset))
+			case batchKindRangeKey:
+				if b.rangeKeyIndex == nil {
+					b.rangeKeyIndex = batchskl.NewSkiplist(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+				}
+				err = b.rangeKeyIndex.Add(uint32(offset))
+			default:
+				err = b.index.Add(uint32(offset))
+			}
+			if err != nil {
+				return err
+			}
 		}
 		b.memTableSize += memTableEntrySize(len(key), len(value))
 	}
@@ -1336,8 +1366,9 @@ func (b *Batch) SetRepr(data []byte) error {
 	b.data = data
 	b.count = uint64(h.Count)
 	var err error
-	if b.db != nil {
-		// Only track memTableSize for batches that will be committed to the DB.
+	if b.db != nil || b.index != nil {
+		// Track memTableSize for batches that will be committed to the DB,
+		// and rebuild indexes for indexed batches.
 		err = b.refreshMemTableSize()
 	}
 	return err
